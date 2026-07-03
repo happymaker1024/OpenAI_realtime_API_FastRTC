@@ -12,6 +12,7 @@ class AsyncRealtimeSession:
     def __init__(self, connection: AsyncRealtimeConnection):
         # 저수준 연결(진짜 WebSocket이든 가짜든)을 주입받아 보관한다.
         self._conn = connection
+        self._response_active = False   # 응답 생성 진행 중 여부
 
     async def open(self, config: SessionConfig) -> None:
         # 오디오 입출력 세션으로 설정한다(첫 이벤트 session.update).
@@ -46,6 +47,10 @@ class AsyncRealtimeSession:
             "audio": b64,                          # base64로 인코딩한 오디오
         })
         # ※ commit/response.create를 우리가 안 보내도, 서버 VAD가 말끝을 감지해 알아서 응답한다.
+
+    async def cancel_response(self) -> None:
+            """진행 중인 응답 생성을 중단하도록 서버에 요청한다."""
+            await self._conn.send_event({"type": "response.cancel"})
 
     # event loop 처리하면서 오디오 프레임 recive 함.
     async def events(self) -> AsyncIterator[dict]:

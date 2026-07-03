@@ -1,6 +1,5 @@
 import asyncio
 
-from fastrtc import AsyncStreamHandler
 from websockets.exceptions import ConnectionClosed
 
 from voice_agent.adapter.async_realtime import AsyncRealtimeSession
@@ -9,6 +8,11 @@ from voice_agent.adapter.transcript import extract_transcript_delta, extract_err
 from voice_agent.domain.audio_frame import AudioFrame
 from voice_agent.domain.session_config import SessionConfig
 
+import numpy as np
+from fastrtc import AsyncStreamHandler, wait_for_item
+from voice_agent.adapter.audio_output import decode_audio_delta
+from voice_agent.adapter.audio_output import decode_audio_delta, is_speech_started
+from voice_agent.infra import transcript_bus
 
 class RealtimeVoiceHandler(AsyncStreamHandler):
     """마이크 오디오를 Realtime으로 흘려보내고, 응답 자막을 터미널에 출력한다."""
@@ -17,6 +21,8 @@ class RealtimeVoiceHandler(AsyncStreamHandler):
         # 입력 오디오를 24kHz로 받아 Realtime의 24kHz PCM에 맞춘다.
         super().__init__(input_sample_rate=24000)
         self._session: AsyncRealtimeSession | None = None
+        self.output_queue: asyncio.Queue = asyncio.Queue()   # ← 재생 큐 추가
+        self._response_active = False
 
     def copy(self) -> "RealtimeVoiceHandler":
         # 접속자마다 새 핸들러 인스턴스
@@ -32,14 +38,52 @@ class RealtimeVoiceHandler(AsyncStreamHandler):
         print("[연결됨] Realtime 세션 시작", flush=True)
         await self._read_events()
 
+    # 사용자가 음성을 끼어드는것,(= 바지인)
+    async def _barge_in(self) -> None:
+        # 사용자가 끼어들면, 아직 재생 안 한 오디오를 전부 버린다.
+        # 1) 우리 재생 큐를 완전히 비운다(get_nowait로 하나씩 꺼내 버림).
+        while not self.output_queue.empty():
+            self.output_queue.get_nowait()
+        # 2) FastRTC가 이미 전송하려고 쥐고 있는 내부 출력 버퍼도 비운다.
+        self.clear_queue()   # 둘 다 비워야 소리가 '뚝' 끊긴다
+
+        # 실제로 응답이 진행 중일 때만 취소 (헛된 취소 → no active response 방지)
+        if self._response_active and self._session is not None:
+            await self._session.cancel_response()
+            self._response_active = False
+
     async def _read_events(self) -> None:
         # 자막·오류를 헬퍼로 판정하고, 핸들러는 출력만 맡는다.
         try:
             async for event in self._session.events():
+                etype = event.get("type")
+                # 응답 생성 진행 상태 추적
+                if etype == "response.created":
+                    self._response_active = True
+                elif etype == "response.done":
+                    self._response_active = False
+                    print(flush=True)
+
                 text = extract_transcript_delta(event)
                 if text:
                     print(text, end="", flush=True)
+                    transcript_bus.publish(text)   # ← 브라우저로도 방송
                     continue
+                # 2) 음성: base64 PCM을 디코드해 재생 큐에 넣는다.  ← 이 교시에 추가
+                #    put_nowait: 기다리지 않고 즉시 큐에 넣기(생산자 역할).
+                #    reshape(1, -1): (N,) 1차원을 (1, N) 2차원(모노 한 채널)으로.
+                audio = decode_audio_delta(event)
+                if audio is not None:
+                    self.output_queue.put_nowait((24000, audio.reshape(1, -1)))
+                    continue
+
+                # 2.5) 바지인: 사용자가 말을 시작하면 재생 중인 오디오를 즉시 버린다
+                # if event.get("type") == "input_audio_buffer.speech_started":
+                if is_speech_started(event):     # ← 인라인 대신 헬퍼
+                    await self._barge_in()
+                    continue
+
+                # 3) 오류 / 응답 끝 (오류는 5교시 헬퍼로 판정)
                 error = extract_error_message(event)
                 if error:
                     print(f"\n[오류] {error}", flush=True)
@@ -64,11 +108,10 @@ class RealtimeVoiceHandler(AsyncStreamHandler):
         await self._session.send_audio(AudioFrame(sample_rate=sample_rate, data=pcm))
 
     async def emit(self):
-        # ⚠️ 중요: emit은 반드시 await로 이벤트 루프에 '양보'해야 한다.
-        # 그냥 return None 하면 루프가 굶어 start_up의 연결까지 멈춘다(FastRTC 함정).
-        # 5교시엔 재생하지 않으므로 잠깐 sleep 후 None을 반환한다. (재생은 6교시)
-        await asyncio.sleep(0.02)
-        return None
+        # FastRTC가 '스피커로 보낼 오디오'가 필요할 때 반복 호출한다(소비자 역할).
+        # wait_for_item: 큐에 항목이 있으면 꺼내 주고, 없으면 잠깐 기다렸다 None을 준다.
+        #   → 내부적으로 await(양보)하므로, 5교시의 sleep 없이도 루프가 굶지 않는다.
+        return await wait_for_item(self.output_queue)
 
     async def shutdown(self) -> None:
         if self._session is not None:

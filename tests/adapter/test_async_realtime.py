@@ -57,3 +57,11 @@ async def test_close_closes_connection():
     await session.close()          # 세션을 닫으면
 
     assert conn.closed is True      # 내부 연결도 닫혀야 한다
+
+async def test_cancel_sends_response_cancel():
+    conn = FakeAsyncConnection()
+    session = AsyncRealtimeSession(connection=conn)
+
+    await session.cancel_response()
+
+    assert conn.sent[-1]["type"] == "response.cancel"

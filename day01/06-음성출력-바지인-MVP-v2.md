@@ -42,6 +42,8 @@
 ### `emit()`은 "재생할 오디오 한 조각"을 돌려준다
 
 > FastRTC는 스피커에 보낼 오디오가 필요할 때 `emit()`을 반복 호출합니다. `emit()`은 **`(sample_rate, numpy 배열)`** 튜플을 돌려주면 그게 재생됩니다. 5교시엔 `None`(재생 없음)을 줬지만, 이번 시간엔 **재생 큐에서 꺼내** 돌려줍니다.
+- WebRTC : UDP 통신
+- WebSocket : TCP 통신
 
 ### 재생 큐 + `wait_for_item`
 
@@ -55,6 +57,7 @@
 
 > 어시스턴트가 말하는 중에 내가 말을 시작하면, 서버는 `input_audio_buffer.speech_started`를 보냅니다. 이때 **재생 큐를 비우고**, FastRTC의 **`clear_queue()`**로 이미 전송 대기 중인 오디오까지 지우면 **즉시 조용해집니다.** 서버(VAD)는 알아서 이전 응답 생성을 멈추고 새 발화를 처리합니다.
 
+- 응성이 끝나면 VAD 패킷이 전달됨
 ---
 
 ## STEP 1 — 🔴🟢 오디오 델타 디코드 헬퍼 (TDD)
@@ -86,6 +89,8 @@ def test_decodes_pcm16_audio_delta():
 def test_returns_none_for_non_audio_event():
     # 음성이 아닌 이벤트(자막/완료)에는 None을 돌려줘야 한다.
     assert decode_audio_delta({"type": "response.output_audio_transcript.delta"}) is None
+
+    # 자막 텍스트 리시브 종요 될 때
     assert decode_audio_delta({"type": "response.done"}) is None
 ```
 
@@ -384,7 +389,7 @@ from voice_agent.adapter.audio_output import decode_audio_delta, is_speech_start
 
 ```python
                 if is_speech_started(event):     # ← 인라인 대신 헬퍼
-                    self._barge_in()
+                    await self._barge_in()
                     continue
 ```
 
