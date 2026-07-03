@@ -14,6 +14,13 @@ from voice_agent.adapter.audio_output import decode_audio_delta
 from voice_agent.adapter.audio_output import decode_audio_delta, is_speech_started
 from voice_agent.infra import transcript_bus
 
+from voice_agent.adapter.function_call import extract_function_call
+from voice_agent.adapter.realtime_tools import build_tools
+from voice_agent.adapter.tools import TOOL_SPECS, run_tool
+from voice_agent.domain.tool_toggle import ToolToggleState
+from voice_agent.usecase.list_active_tools import ListActiveTools
+
+
 class RealtimeVoiceHandler(AsyncStreamHandler):
     """마이크 오디오를 Realtime으로 흘려보내고, 응답 자막을 터미널에 출력한다."""
 
@@ -23,6 +30,12 @@ class RealtimeVoiceHandler(AsyncStreamHandler):
         self._session: AsyncRealtimeSession | None = None
         self.output_queue: asyncio.Queue = asyncio.Queue()   # ← 재생 큐 추가
         self._response_active = False
+        # 토글: 처음엔 두 도구를 모두 켠 상태로 시작(원하면 하나만 켜도 됨).
+        self._toggles = ToolToggleState()
+        self._toggles.toggle("get_current_time")
+        self._toggles.toggle("get_current_date")
+        self._toggles.toggle("get_weather")
+        self._toggles.toggle("calculate")
 
     def copy(self) -> "RealtimeVoiceHandler":
         # 접속자마다 새 핸들러 인스턴스
@@ -34,8 +47,15 @@ class RealtimeVoiceHandler(AsyncStreamHandler):
         config = SessionConfig()
         conn = await AsyncWebSocketConnection.connect(model=config.model)
         self._session = AsyncRealtimeSession(connection=conn)
-        await self._session.open(config)
-        print("[연결됨] Realtime 세션 시작", flush=True)
+
+        # 1) 토글로 켜진 도구 명세만 고른다(3교시 유즈케이스 재사용).
+        active_specs = ListActiveTools(registry=_StaticToolRegistry()).execute(self._toggles)
+        # 2) 명세를 Realtime 함수 정의 JSON으로 변환.
+        tools = build_tools(active_specs)
+        # 3) 도구를 실은 채로 세션을 연다.
+        await self._session.open(config, tools=tools)
+
+        print(f"[연결됨] 도구 {len(tools)}개 활성", flush=True)
         await self._read_events()
 
     # 사용자가 음성을 끼어드는것,(= 바지인)
@@ -83,6 +103,12 @@ class RealtimeVoiceHandler(AsyncStreamHandler):
                     await self._barge_in()
                     continue
 
+                # 2.7) 함수 호출: 모델이 도구 실행을 요청했다  ← 이 교시에 추가
+                fc = extract_function_call(event)
+                if fc is not None:
+                    await self._handle_tool_call(fc)
+                    continue
+
                 # 3) 오류 / 응답 끝 (오류는 5교시 헬퍼로 판정)
                 error = extract_error_message(event)
                 if error:
@@ -92,6 +118,16 @@ class RealtimeVoiceHandler(AsyncStreamHandler):
         except ConnectionClosed:
             # 중지/새로고침 등으로 세션이 닫히면 조용히 종료 (정상 상황)
             print("[종료] 세션이 닫혔습니다", flush=True)
+
+    async def _handle_tool_call(self, fc: dict) -> None:
+        # 1) 이름·인자로 실제 도구를 실행한다(결과는 JSON 문자열).
+        output = run_tool(fc["name"], fc["arguments"])
+        print(f"\n[도구 실행] {fc['name']}({fc['arguments']}) → {output}", flush=True)
+        # 2) 결과를 같은 call_id로 모델에 돌려준다.
+        await self._session.send_tool_result(call_id=fc["call_id"], output=output)
+        # 3) "이제 이 결과로 답해줘"라고 최종 응답을 요청한다.
+        await self._session.request_response()
+
 
     async def receive(self, frame) -> None:
         # FastRTC가 마이크 프레임이 올 때마다 호출한다.
@@ -116,3 +152,11 @@ class RealtimeVoiceHandler(AsyncStreamHandler):
     async def shutdown(self) -> None:
         if self._session is not None:
             await self._session.close()
+
+class _StaticToolRegistry:
+    """TOOL_SPECS를 그대로 돌려주는 레지스트리(3교시 ToolRegistryPort 모양)."""
+
+    def all_specs(self):
+        return TOOL_SPECS
+    
+

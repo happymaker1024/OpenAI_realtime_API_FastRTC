@@ -65,3 +65,38 @@ async def test_cancel_sends_response_cancel():
     await session.cancel_response()
 
     assert conn.sent[-1]["type"] == "response.cancel"
+
+async def test_open_includes_tools_when_given():
+    conn = FakeAsyncConnection()
+    session = AsyncRealtimeSession(connection=conn)
+
+    tools = [{"type": "function", "name": "get_weather",
+              "description": "날씨", "parameters": {"type": "object", "properties": {}, "required": []}}]
+    await session.open(SessionConfig(), tools=tools)
+
+    ev = conn.sent[0]
+    # session.update 안에 tools와 tool_choice가 실려야 한다.
+    assert ev["session"]["tools"] == tools
+    assert ev["session"]["tool_choice"] == "auto"
+
+
+async def test_send_tool_result_creates_function_output():
+    conn = FakeAsyncConnection()
+    session = AsyncRealtimeSession(connection=conn)
+
+    await session.send_tool_result(call_id="call_abc", output='{"result": "맑음"}')
+
+    ev = conn.sent[0]
+    assert ev["type"] == "conversation.item.create"
+    assert ev["item"]["type"] == "function_call_output"
+    assert ev["item"]["call_id"] == "call_abc"          # 같은 call_id로 이어붙임
+    assert ev["item"]["output"] == '{"result": "맑음"}'
+
+
+async def test_request_response_sends_response_create():
+    conn = FakeAsyncConnection()
+    session = AsyncRealtimeSession(connection=conn)
+
+    await session.request_response()
+
+    assert conn.sent[0]["type"] == "response.create"

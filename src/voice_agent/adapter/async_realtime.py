@@ -14,30 +14,30 @@ class AsyncRealtimeSession:
         self._conn = connection
         self._response_active = False   # 응답 생성 진행 중 여부
 
-    async def open(self, config: SessionConfig) -> None:
-        # 오디오 입출력 세션으로 설정한다(첫 이벤트 session.update).
-        # - output_modalities=["audio"]: 음성으로 응답 (자막 delta도 함께 옴)
-        # - turn_detection: 서버가 말끝을 자동 감지(VAD)
-        await self._conn.send_event({          # await: 전송이 끝날 때까지 양보
-            "type": "session.update",
-            "session": {
-                "type": "realtime",
-                "model": config.model,               # 설정에서 온 모델(기본 gpt-realtime)
-                "output_modalities": ["audio"],      # 음성으로 응답받기
-                "audio": {
-                    "input": {                       # 입력(마이크) 오디오 설정
-                        "format": {"type": "audio/pcm", "rate": 24000},   # 24kHz PCM
-                        "turn_detection": {"type": "semantic_vad"},       # 말끝 자동 감지
-                    },
-                    "output": {                      # 출력(응답) 오디오 설정
-                        "format": {"type": "audio/pcm", "rate": 24000},   # rate 필수!(누락 시 오류)
-                        "voice": config.voice,       # 합성 음성 종류
-                    },
+    async def open(self, config: SessionConfig, tools: list[dict] | None = None) -> None:
+        # 세션 설정(session.update)을 구성한다.
+        session: dict = {
+            "type": "realtime",
+            "model": config.model,
+            "output_modalities": ["audio"],
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": 24000},
+                    "turn_detection": {"type": "semantic_vad"},
                 },
-                "instructions": "You are a helpful voice assistant. 한국어로 짧고 자연스럽게 답하세요.",
+                "output": {
+                    "format": {"type": "audio/pcm", "rate": 24000},
+                    "voice": config.voice,
+                },
             },
-        })
-
+            "instructions": "You are a helpful voice assistant. 한국어로 짧고 자연스럽게 답하세요.",
+        }
+        # 도구가 주어졌을 때만 tools/tool_choice를 얹는다.
+        if tools:
+            session["tools"] = tools          # 모델이 쓸 수 있는 함수 목록
+            session["tool_choice"] = "auto"   # 언제 쓸지는 모델이 알아서
+        await self._conn.send_event({"type": "session.update", "session": session})
+        
     async def send_audio(self, frame: AudioFrame) -> None:
         # 오디오 한 조각을 Realtime에 흘려보낸다.
         # PCM 원본 바이트 → base64 문자열로 인코딩(JSON에 담아 보내려면 문자열이어야 함).
@@ -58,6 +58,22 @@ class AsyncRealtimeSession:
         # 호출한 쪽은 `async for event in session.events():` 로 받아 쓴다.
         while True:
             yield await self._conn.recv_event()   # 이벤트 하나를 받아(await) 내보낸다(yield)
+
+    async def send_tool_result(self, call_id: str, output: str) -> None:
+        # 함수 실행 결과를 '대화 아이템'으로 모델에 돌려준다.
+        await self._conn.send_event({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "function_call_output",   # 이 아이템이 '함수 결과'임을 표시
+                "call_id": call_id,               # 아까 요청과 같은 영수증 번호
+                "output": output,                 # 결과(JSON 문자열)
+            },
+        })
+
+    async def request_response(self) -> None:
+        # "이제 방금 받은 결과로 최종 응답을 만들어줘"라고 요청한다.
+        await self._conn.send_event({"type": "response.create"})
+
 
     async def close(self) -> None:
         # 내부 연결을 닫는다.
